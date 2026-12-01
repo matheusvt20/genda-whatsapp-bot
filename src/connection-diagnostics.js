@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 
 export const DIAGNOSTICS_VERSION = "2026-10-12.1";
 const DAY_MS = 86400000;
-const EVENTS = new Set(["process_started", "process_shutdown", "runtime_sample", "session_start", "session_connected", "session_closed", "transport_closed", "transport_error", "transport_http_error", "provider_stream_error", "reconnect_scheduled", "reconnect_failed", "internal_recovery", "auth_loaded", "auth_backup_failed", "auth_cleared", "event_handler_failed", "manual_wipe", "health_warning"]);
+const EVENTS = new Set(["decrypt_retry_pending", "process_started", "process_shutdown", "runtime_sample", "session_start", "session_connected", "session_closed", "transport_closed", "transport_error", "transport_http_error", "provider_stream_error", "reconnect_scheduled", "reconnect_failed", "internal_recovery", "auth_loaded", "auth_backup_failed", "auth_cleared", "event_handler_failed", "manual_wipe", "health_warning"]);
 const LABELS = {
   cause: new Set(["internal_action", "device_removed", "authorization_rejected", "session_conflict", "provider_stream_error", "transport_failure", "transport_closed_unknown", "unknown"]),
   reason: new Set(["SIGTERM", "SIGINT", "api_wipe", "fresh_qr", "decrypt_recovery", "decrypt_unhealthy", "listener_recovery", "listener_unhealthy", "revoked_auth", "startup", "reconnect", "process_shutdown", "resource_pressure", "unknown"]),

@@ -7,7 +7,7 @@ import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { monitorEventLoopDelay } from "node:perf_hooks";
-import { useMultiFileAuthState } from "@whiskeysockets/baileys";
+import { proto, useMultiFileAuthState } from "@whiskeysockets/baileys";
 import { Boom } from "@hapi/boom";
 import * as auth from "../src/session-auth.js";
 import * as lifecycle from "../src/session-lifecycle.js";
@@ -38,13 +38,13 @@ async function runtime(t, options = {}) {
   source = source.slice(source.indexOf("const originalConsoleInfo"));
   const startup = source.indexOf("void startServer().catch");
   source = source.slice(0, startup) + source.slice(source.indexOf("async function shutdown", startup));
-  source += "\nglobalThis.runtime = { createSession, clearStoredSessionAuth, sessions, resetSessionReconnectState, restoreAllSessions, connectionJournal, reconnectTracker, shutdown, endSessionInternally, forwardWhatsAppMessage };";
+  source += "\nglobalThis.runtime = { createSession, clearStoredSessionAuth, sessions, resetSessionReconnectState, restoreAllSessions, connectionJournal, reconnectTracker, shutdown, endSessionInternally, forwardWhatsAppMessage, observeLiveMessageHealth, decryptRecoveryState };";
   const context = vm.createContext({
     ...auth, ...lifecycle, ...disconnect, ...reconnect, ...phone, ...diagnostics, ...messageContent, createMessageDeliveryTracker,
     monitorEventLoopDelay, supabaseHeaders,
     fs, path, randomUUID, Boom, express,
     createMediaStorage: () => ({}), DEFAULT_MEDIA_RETENTION_MS: 15 * 24 * 60 * 60 * 1000,
-    useMultiFileAuthState,
+    proto, useMultiFileAuthState,
     makeCacheableSignalKeyStore: (keys) => keys,
     fetchLatestBaileysVersion: async () => ({ version: [2, 3000, 1043857760] }),
     makeWASocket: (socketOptions) => {
@@ -223,4 +223,46 @@ test("real inbound handler forwards late ad metadata for an existing ID without 
   assert.equal(sent.length,2);
   assert.equal(JSON.parse(sent[0].body).ad_context,undefined);
   assert.equal(JSON.parse(sent[1].body).ad_context.source_id,"ad-1");
+});
+
+test("only sustained decryption failure across distinct live direct chats warrants a soft reconnect", async (t) => {
+  const { api, session } = await runtime(t);
+  const now = Date.now();
+  const observe = (id, peer, extra = {}) => api.observeLiveMessageHealth(session, {
+    key: { id, remoteJid: peer }, messageTimestamp: now / 1000,
+    messageStubType: proto.WebMessageInfo.StubType.CIPHERTEXT, messageStubParameters: ["Bad MAC"], ...extra,
+  }, now);
+  session.status = "connected";
+  session.connectedAt = now - 180000;
+  const first = "5511@s.whatsapp.net";
+  const second = "5522@lid";
+  for (let i = 0; i < 12; i++) {
+    observe("repeat", first);
+    observe(String(i), "group@g.us");
+    observe(String(i), second, { messageTimestamp: (now - 3600000) / 1000 });
+  }
+  assert.equal(session.recentDecryptFailures.length, 1);
+  for (let i = 0; i < 8; i++) observe(String(i), first);
+  assert.equal(session.status, "connected");
+  observe("ok", second, { message: { conversation: "ok" } });
+  assert.equal(session.recentDecryptFailures.length, 0);
+  for (let i = 0; i < 8; i++) observe(String(i), i % 2 ? first : second);
+  assert.equal(session.status, "reconnecting");
+  await session.runLifecycle(() => {});
+});
+
+test("persistent message errors after a soft retry preserve the socket for key recovery", async (t) => {
+  const { api, session, requests } = await runtime(t);
+  const now = Date.now();
+  session.status = "connected";
+  session.connectedAt = now - 180000;
+  api.decryptRecoveryState.set(session.sessionKey, { softReconnects: 1, lastSoftReconnectAt: now - 180000 });
+  for (let i = 0; i < 8; i++) {
+    api.observeLiveMessageHealth(session, { key: { id: String(i), remoteJid: i % 2 ? "5511@lid" : "5522@lid" },
+      messageTimestamp: now / 1000, messageStubType: proto.WebMessageInfo.StubType.CIPHERTEXT,
+      messageStubParameters: ["No session record"] }, now);
+  }
+  assert.equal(session.status, "connected");
+  assert.ok(session.sock);
+  assert.equal(requests.some((request) => request.method === "DELETE"), false);
 });

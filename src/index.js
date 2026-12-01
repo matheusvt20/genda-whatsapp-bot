@@ -230,7 +230,7 @@ function recordConnectionDiagnostic(type, sessionKey, details = {}) {
     heap_mb: memory.heapUsed / 1048576,
     uptime_ms: process.uptime() * 1000,
     connected_ms: session?.connectedAt ? now - session.connectedAt : undefined,
-    decrypt_errors: session?.decryptErrorTimestamps?.length || 0,
+    decrypt_errors: session?.recentDecryptFailures?.length || 0,
     decrypt_errors_total: session?.decryptErrorsTotal || 0,
     last_message_age_ms: session?.lastNotifyUpsertAt ? now - session.lastNotifyUpsertAt : undefined,
     last_transport_age_ms: session?.lastTransportMessageAt ? now - session.lastTransportMessageAt : undefined,
@@ -1688,31 +1688,25 @@ function getDecryptRecovery(sessionKey, now = Date.now()) {
   return current;
 }
 
-function recordDecryptError(session, obj, msg) {
-  if (session) session.decryptErrorsTotal = (session.decryptErrorsTotal || 0) + 1;
-  if (!session || session.healthMarkedDisconnected || session.decryptRecoveryInProgress) return;
+function observeLiveMessageHealth(session, message, now = Date.now()) {
+  const { remoteJid: peer, id } = message.key || {};
+  if (!id || !/@(s\.whatsapp\.net|lid)$/.test(peer) || session.status !== "connected") return;
+  const sentAt = messageTimestampMs(message.messageTimestamp);
+  if (!message.messageTimestamp || !(sentAt >= now - DECRYPT_ERROR_WINDOW_MS && sentAt <= now + DECRYPT_ERROR_WINDOW_MS)) return;
 
-  const now = Date.now();
-  if (session.connectedAt && now - session.connectedAt < DECRYPT_RECOVERY_CONNECTION_GRACE_MS) {
+  if (message.message && Object.keys(message.message).length) {
+    session.recentDecryptFailures = [];
     return;
   }
+  if (message.messageStubType !== proto.WebMessageInfo.StubType.CIPHERTEXT ||
+      !isSessionDecryptError(null, message.messageStubParameters?.[0])) return;
+  if (now - session.connectedAt < DECRYPT_RECOVERY_CONNECTION_GRACE_MS) return;
 
-  session.decryptErrorTimestamps = (session.decryptErrorTimestamps || [])
-    .filter((timestamp) => now - timestamp < DECRYPT_ERROR_WINDOW_MS);
-  session.decryptErrorTimestamps.push(now);
-
-  if (session.status !== "connected" || session.decryptErrorTimestamps.length < DECRYPT_ERROR_THRESHOLD) return;
-
-  recoverUnhealthyDecryptSession(session, obj, msg, now);
-}
-
-function recoverUnhealthyDecryptSession(session, obj, msg, now = Date.now()) {
-  if (!session || session.healthMarkedDisconnected || session.decryptRecoveryInProgress) return;
-
-  session.decryptErrorTimestamps = (session.decryptErrorTimestamps || [])
-    .filter((timestamp) => now - timestamp < DECRYPT_ERROR_WINDOW_MS);
-
-  if (session.status !== "connected" || session.decryptErrorTimestamps.length < DECRYPT_ERROR_THRESHOLD) return;
+  const failures = session.recentDecryptFailures.filter((entry) => now - entry.at < DECRYPT_ERROR_WINDOW_MS);
+  session.recentDecryptFailures = failures;
+  if (failures.some((entry) => entry.id === id && entry.peer === peer)) return;
+  failures.push({ id, peer, at: now });
+  if (failures.length < DECRYPT_ERROR_THRESHOLD || !failures.some((entry) => entry.peer !== peer)) return;
 
   const recovery = getDecryptRecovery(session.sessionKey, now);
   const canSoftReconnect =
@@ -1724,14 +1718,14 @@ function recoverUnhealthyDecryptSession(session, obj, msg, now = Date.now()) {
     recovery.lastSoftReconnectAt = now;
     session.status = "reconnecting";
     session.lastError = "Falha temporária ao descriptografar mensagens. Tentando reconectar a sessão.";
-    session.decryptErrorTimestamps = [];
+    session.recentDecryptFailures = [];
     session.decryptRecoveryInProgress = true;
 
     console.warn("[bot] session soft reconnect by decrypt health check", {
       sessionKey: session.sessionKey,
       softReconnects: recovery.softReconnects,
       errorsInWindow: DECRYPT_ERROR_THRESHOLD,
-      reason: msg || obj?.err?.message || obj?.error?.message || "decrypt_error",
+      reason: "multiple_direct_chats",
     });
 
     endSessionInternally(session, "decrypt_recovery");
@@ -1745,23 +1739,10 @@ function recoverUnhealthyDecryptSession(session, obj, msg, now = Date.now()) {
     return;
   }
 
-  session.status = "needs_reconnect";
-  session.lastError = "Sessão do WhatsApp sem chave para descriptografar mensagens. Reconecte pelo QR.";
-  session.healthMarkedDisconnected = true;
-  console.error("[bot] session marked disconnected by decrypt health check", {
-    sessionKey: session.sessionKey,
-    errorsInWindow: session.decryptErrorTimestamps.length,
-    reason: msg || obj?.err?.message || obj?.error?.message || "decrypt_error",
-  });
+  // Keep the paired socket available for the provider's per-message key retries.
+  recordConnectionDiagnostic("decrypt_retry_pending", session.sessionKey);
+  session.recentDecryptFailures = [];
 
-  endSessionInternally(session, "decrypt_unhealthy");
-
-  void syncConnectionStatus(session.sessionKey, "disconnected", {
-    phone: session.phone,
-    lastError: session.lastError,
-    healthReason: "decrypt_error",
-  })
-    .catch((error) => console.error("[bot] failed to sync unhealthy session status", error));
 }
 
 function makeSessionLogger(session) {
@@ -1774,7 +1755,7 @@ function makeSessionLogger(session) {
       const node = obj?.reasonNode || obj?.fullErrorNode;
       recordConnectionDiagnostic("provider_stream_error", session.sessionKey, disconnectDiagnostics({ data: node }, Number(obj?.fullErrorNode?.attrs?.code)));
     }
-    if (decryptError) recordDecryptError(session, obj, msg);
+    if (decryptError) session.decryptErrorsTotal = (session.decryptErrorsTotal || 0) + 1;
     if (msg === "sending receipt for messages" && obj?.attrs?.type === "peer_msg") {
       recordLowLevelPeerSignal(session);
     }
@@ -1950,7 +1931,7 @@ async function startSession(sessionKey) {
       connectedAt: null,
       authCleared: false,
       processLock,
-      decryptErrorTimestamps: [],
+      recentDecryptFailures: [],
       healthMarkedDisconnected: false,
       decryptRecoveryInProgress: false,
       messageListenerRecoveryInProgress: false,
@@ -2028,7 +2009,7 @@ async function startSession(sessionKey) {
       session.hasOpened = true;
       session.healthMarkedDisconnected = false;
       session.decryptRecoveryInProgress = false;
-      session.decryptErrorTimestamps = [];
+      session.recentDecryptFailures = [];
       session.messageListenerRecoveryInProgress = false;
       session.lastLowLevelPeerMessageAt = null;
       session.lastNotifyUpsertAt = null;
@@ -2037,7 +2018,6 @@ async function startSession(sessionKey) {
       session.lastError = null;
       session.acceptMessagesAfterMs = Date.now() - MESSAGE_REPLAY_GRACE_MS;
       console.log("[bot] session connected", { sessionKey, phonePresent: Boolean(session.phone) });
-      recoverUnhealthyDecryptSession(session, { message: "decrypt errors during reconnect" }, "decrypt_errors_during_connect");
       if (session.status !== "connected") return;
       await syncConnectionStatus(sessionKey, "connected", { phone: session.phone, lastError: session.lastError });
 
@@ -2170,6 +2150,7 @@ async function startSession(sessionKey) {
 
     if (type === "notify") {
       for (const message of messages || []) {
+        observeLiveMessageHealth(session, message);
         if (message?.key?.fromMe) {
           rememberOutboundMessage(message.key, message.message);
         }
