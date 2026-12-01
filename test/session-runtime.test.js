@@ -55,6 +55,9 @@ async function runtime(t, options = {}) {
     },
     fetch: async (url, init = {}) => {
       requests.push({ url: String(url), method: init.method || "GET", body: init.body });
+      if (String(url).includes("/whatsapp_messages?") && options.conversation) {
+        return new Response(JSON.stringify([{ whatsapp_message_id: "original-provider-id", direction: "inbound", created_at: "2026-12-01T10:51:41Z" }]), { headers: { "content-type": "application/json" } });
+      }
       if (String(url).includes("/whatsapp_conversations?") && options.conversation) {
         return new Response(JSON.stringify(options.conversation), { headers: { "content-type": "application/json" } });
       }
@@ -293,8 +296,9 @@ test("history recovery requires a live session and selects the conversation with
   assert.equal(body.requested, true);
   assert.equal(request[0], 50);
   assert.equal(request[1].remoteJid, "5511888888888@s.whatsapp.net");
-  assert.equal(request[1].id, undefined);
-  assert.ok(request[2] > Date.now() - 10000);
+  assert.equal(request[1].id, "original-provider-id");
+  assert.equal(request[1].fromMe, false);
+  assert.equal(request[2], Date.parse("2026-12-01T10:51:41Z"));
   assert.ok(requests.some(r => r.url.includes("user_id=eq." + sessionKey + "&id=eq." + conversationId)));
   assert.equal(requests.some(r => r.method === "DELETE"), false);
 });

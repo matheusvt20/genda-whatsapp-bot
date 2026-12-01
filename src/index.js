@@ -2555,8 +2555,18 @@ app.post("/api/session/history", requireInternalToken, async (req, res) => {
     if (!jid || !/@(s\.whatsapp\.net|lid|g\.us)$/.test(jid)) {
       return res.status(404).json({ error: "conversation_not_found" });
     }
-    // Optional oldest-message fields are omitted to retrieve the latest page.
-    await session.sock.fetchMessageHistory(50, { remoteJid: jid }, Date.now());
+    const cursorResponse = await supabaseFetch(
+      `/whatsapp_messages?user_id=eq.${sessionKey}&conversation_id=eq.${conversationId}&whatsapp_message_id=not.is.null&select=whatsapp_message_id,direction,created_at&order=created_at.desc&limit=1`,
+      { signal: AbortSignal.timeout(5000) },
+    );
+    if (!cursorResponse?.ok) throw new Error("message_lookup_failed");
+    const [cursor] = await cursorResponse.json();
+    if (!cursor) return res.status(409).json({ error: "history_cursor_unavailable" });
+    await session.sock.fetchMessageHistory(50, {
+      remoteJid: jid,
+      id: cursor.whatsapp_message_id,
+      fromMe: cursor.direction === "outbound",
+    }, Date.parse(cursor.created_at));
     return res.status(202).json({ requested: true });
   } catch {
     return res.status(502).json({ error: "history_request_failed" });
