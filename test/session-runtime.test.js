@@ -32,7 +32,7 @@ async function runtime(t, options = {}) {
   await initial.saveCreds();
   const routes = new Map();
   const middlewares=[];
-  const app = { disable() {}, use(...args) { middlewares.push(args); }, get(route, ...handlers) { routes.set(route, handlers); }, post() {} };
+  const app = { disable() {}, use(...args) { middlewares.push(args); }, get(route, ...handlers) { routes.set(route, handlers); }, post(route, ...handlers) { routes.set(route, handlers); } };
   const express = Object.assign(() => app, { json: () => () => {} });
   let source = await fs.readFile(new URL("../src/index.js", import.meta.url), "utf8");
   source = source.slice(source.indexOf("const originalConsoleInfo"));
@@ -55,6 +55,9 @@ async function runtime(t, options = {}) {
     },
     fetch: async (url, init = {}) => {
       requests.push({ url: String(url), method: init.method || "GET", body: init.body });
+      if (String(url).includes("/whatsapp_conversations?") && options.conversation) {
+        return new Response(JSON.stringify(options.conversation), { headers: { "content-type": "application/json" } });
+      }
       if (String(url).includes("/storage/") && init.method === "GET") return new Response(null, { status: 404 });
       if (String(url).includes("/storage/") && init.method === "POST") await options.onUpload?.();
       return new Response(JSON.stringify(init.method === "POST" || init.method === "DELETE" ? {} : []), { headers: { "content-type": "application/json" } });
@@ -265,4 +268,33 @@ test("persistent message errors after a soft retry preserve the socket for key r
   assert.equal(session.status, "connected");
   assert.ok(session.sock);
   assert.equal(requests.some((request) => request.method === "DELETE"), false);
+});
+
+
+test("history recovery requires a live session and selects the conversation within its workspace", async (t) => {
+  const { api, session, sockets, routes, requests } = await runtime(t, { conversation: [{ whatsapp_jid: "5511888888888@s.whatsapp.net" }] });
+  const handler = routes.get("/api/session/history").at(-1);
+  const sessionKey = "38ced940-4340-433d-bdf0-a0df77a78bba";
+  const conversationId = "9d1afe1d-0414-45fd-84df-940e005fb758";
+  let status, body;
+  const res = { status(value) { status = value; return this; }, json(value) { body = value; return this; } };
+  await handler({ body: { sessionKey: "bad", conversationId } }, res);
+  assert.equal(status, 400);
+  await handler({ body: { sessionKey, conversationId } }, res);
+  assert.equal(status, 409);
+  // Register the fixture under the validated workspace ID.
+  api.sessions.set(sessionKey, session);
+  t.after(() => api.sessions.delete(sessionKey));
+  session.status = "connected";
+  let request;
+  sockets[0].fetchMessageHistory = async (...args) => { request = args; };
+  await handler({ body: { sessionKey, conversationId } }, res);
+  assert.equal(status, 202);
+  assert.equal(body.requested, true);
+  assert.equal(request[0], 50);
+  assert.equal(request[1].remoteJid, "5511888888888@s.whatsapp.net");
+  assert.equal(request[1].id, undefined);
+  assert.ok(request[2] > Date.now() - 10000);
+  assert.ok(requests.some(r => r.url.includes("user_id=eq." + sessionKey + "&id=eq." + conversationId)));
+  assert.equal(requests.some(r => r.method === "DELETE"), false);
 });

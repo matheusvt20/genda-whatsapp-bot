@@ -2533,6 +2533,36 @@ app.get("/api/media/:token", async (req, res) => {
   }
 });
 
+// Request original chat history from the paired phone for a verified workspace conversation.
+app.post("/api/session/history", requireInternalToken, async (req, res) => {
+  const { sessionKey, conversationId } = req.body || {};
+  const uuidPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+  if (!uuidPattern.test(sessionKey || "") || !uuidPattern.test(conversationId || "")) {
+    return res.status(400).json({ error: "invalid_conversation" });
+  }
+  const session = getExistingSession(sessionKey);
+  if (!session?.sock || session.status !== "connected") {
+    return res.status(409).json({ error: "session_unavailable" });
+  }
+  try {
+    const response = await supabaseFetch(
+      `/whatsapp_conversations?user_id=eq.${sessionKey}&id=eq.${conversationId}&select=whatsapp_jid&limit=1`,
+      { signal: AbortSignal.timeout(5000) },
+    );
+    if (!response?.ok) throw new Error("conversation_lookup_failed");
+    const [conversation] = await response.json();
+    const jid = conversation?.whatsapp_jid;
+    if (!jid || !/@(s\.whatsapp\.net|lid|g\.us)$/.test(jid)) {
+      return res.status(404).json({ error: "conversation_not_found" });
+    }
+    // Optional oldest-message fields are omitted to retrieve the latest page.
+    await session.sock.fetchMessageHistory(50, { remoteJid: jid }, Date.now());
+    return res.status(202).json({ requested: true });
+  } catch {
+    return res.status(502).json({ error: "history_request_failed" });
+  }
+});
+
 app.post("/api/session/start", requireInternalToken, async (req, res) => {
   const sessionKey = String(req.body?.sessionKey || req.body?.session_key || req.body?.userId || "").trim();
   if (!sessionKey) return res.status(400).json({ success: false, error: "sessionKey required" });
