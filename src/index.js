@@ -75,6 +75,7 @@ const MESSAGE_LISTENER_STALE_MS = Number(process.env.WHATSAPP_MESSAGE_LISTENER_S
 const MESSAGE_LISTENER_SOFT_RECONNECT_MAX_ATTEMPTS = Number(process.env.WHATSAPP_MESSAGE_LISTENER_SOFT_RECONNECT_MAX_ATTEMPTS || 1);
 const MESSAGE_LISTENER_SOFT_RECONNECT_COOLDOWN_MS = Number(process.env.WHATSAPP_MESSAGE_LISTENER_SOFT_RECONNECT_COOLDOWN_MS || 5 * 60 * 1000);
 const MESSAGE_LISTENER_RECOVERY_RESET_MS = Number(process.env.WHATSAPP_MESSAGE_LISTENER_RECOVERY_RESET_MS || 30 * 60 * 1000);
+const OFFLINE_SYNC_STALE_MS = 2 * 60 * 1000;
 const SESSION_HEALTH_CHECK_INTERVAL_MS = Number(process.env.WHATSAPP_SESSION_HEALTH_CHECK_INTERVAL_MS || 30 * 1000);
 const SESSION_PROCESS_LOCK_TTL_MS = Number(process.env.WHATSAPP_SESSION_PROCESS_LOCK_TTL_MS || 45 * 1000);
 const SESSION_PROCESS_LOCK_REFRESH_MS = Number(process.env.WHATSAPP_SESSION_PROCESS_LOCK_REFRESH_MS || 15 * 1000);
@@ -217,6 +218,7 @@ const connectionJournal = createConnectionJournal({
   onError: () => console.error("[connection-diagnostic] journal persistence failed"),
 });
 let runtimeSample = {};
+let lastResourceWarningAt = 0;
 let previousCpu = process.cpuUsage?.();
 let previousCpuAt = Date.now();
 
@@ -260,7 +262,9 @@ function sampleConnectionRuntime() {
   previousCpuAt = now;
   loopDelay.reset();
   recordConnectionDiagnostic("runtime_sample", null);
-  if (runtimeSample.event_loop_max_ms > 1000 || runtimeSample.rss_mb > 768) {
+  const hasPressure = runtimeSample.event_loop_max_ms > 1000 || runtimeSample.rss_mb > 768;
+  if (hasPressure && now - lastResourceWarningAt >= 5 * 60 * 1000) {
+    lastResourceWarningAt = now;
     recordConnectionDiagnostic("health_warning", null, { reason: "resource_pressure" });
   }
 }
@@ -577,6 +581,9 @@ function getSessionResponse(session) {
     phone,
     phone_number: phone,
     diagnostics: {
+      offline_sync_pending: session?.offlineSyncStartedAt != null,
+      offline_sync_stalled: hasStalledOfflineSync(session),
+      status_frames: session?.statusFrames ?? 0,
       last_low_level_message_at: session?.lastLowLevelPeerMessageAt
         ? new Date(session.lastLowLevelPeerMessageAt).toISOString()
         : null,
@@ -603,8 +610,14 @@ function getDisconnectedSessionResponse(sessionKey) {
 function effectiveSessionStatus(session, now = Date.now()) {
   if (!session) return "disconnected";
   if (session.status !== "connected") return session.status;
+  if (hasStalledOfflineSync(session, now)) return "reconnecting";
   if (hasStaleMessageListener(session, now)) return "needs_reconnect";
   return session.status;
+}
+
+function hasStalledOfflineSync(session, now = Date.now()) {
+  return session?.status === "connected" && session.offlineSyncStartedAt != null &&
+    now - (session.offlineSyncProgressAt ?? session.offlineSyncStartedAt) >= OFFLINE_SYNC_STALE_MS;
 }
 
 function hasStaleMessageListener(session, now = Date.now()) {
@@ -634,9 +647,16 @@ function recordLowLevelPeerSignal(session) {
 }
 
 async function recoverStaleMessageListener(session) {
-  if (!hasStaleMessageListener(session) || session.messageListenerRecoveryInProgress) return false;
-
   const now = Date.now();
+  const pendingOfflineSync = hasStalledOfflineSync(session, now);
+  if ((!pendingOfflineSync && !hasStaleMessageListener(session, now)) || session.messageListenerRecoveryInProgress) return false;
+  if (pendingOfflineSync && !session.offlineSyncStallReported) {
+    session.offlineSyncStallReported = true;
+    recordConnectionDiagnostic("offline_sync_stalled", session.sessionKey, {
+      status_frames: session.statusFrames ?? 0,
+    });
+  }
+
   const recovery = getMessageListenerRecovery(session.sessionKey, now);
   const canSoftReconnect =
     recovery.softReconnects < MESSAGE_LISTENER_SOFT_RECONNECT_MAX_ATTEMPTS &&
@@ -646,7 +666,9 @@ async function recoverStaleMessageListener(session) {
     recovery.softReconnects += 1;
     recovery.lastSoftReconnectAt = now;
     session.status = "reconnecting";
-    session.lastError = "Listener de mensagens sem eventos recentes. Tentando reconectar a sessão.";
+    session.lastError = pendingOfflineSync
+      ? "Sincronização de mensagens pendentes interrompida. Tentando reconectar a sessão."
+      : "Listener de mensagens sem eventos recentes. Tentando reconectar a sessão.";
     session.messageListenerRecoveryInProgress = true;
     session.lastMessageListenerReconnectAt = now;
     session.lowLevelPeerSignalsSinceNotify = 0;
@@ -654,12 +676,14 @@ async function recoverStaleMessageListener(session) {
     console.warn("[bot] session soft reconnect by message listener health check", {
       sessionKey: session.sessionKey,
       softReconnects: recovery.softReconnects,
-      staleMs: now - session.lastLowLevelPeerMessageAt,
-      lastLowLevelPeerMessageAt: new Date(session.lastLowLevelPeerMessageAt).toISOString(),
+      staleMs: now - (pendingOfflineSync
+        ? session.offlineSyncProgressAt ?? session.offlineSyncStartedAt
+        : session.lastLowLevelPeerMessageAt),
+      lastLowLevelPeerMessageAt: session.lastLowLevelPeerMessageAt ? new Date(session.lastLowLevelPeerMessageAt).toISOString() : null,
       lastNotifyUpsertAt: session.lastNotifyUpsertAt ? new Date(session.lastNotifyUpsertAt).toISOString() : null,
     });
 
-    endSessionInternally(session, "listener_recovery");
+    endSessionInternally(session, pendingOfflineSync ? "offline_sync_recovery" : "listener_recovery");
 
     await syncConnectionStatus(session.sessionKey, "reconnecting", {
       phone: session.phone,
@@ -668,6 +692,9 @@ async function recoverStaleMessageListener(session) {
     });
     return true;
   }
+
+  // After the recovery window, the health check can retry with the same credentials.
+  if (pendingOfflineSync) return false;
 
   session.status = "needs_reconnect";
   session.lastError = "Sessão conectada, mas sem entregar eventos de mensagem. Reconecte pelo QR.";
@@ -2460,10 +2487,12 @@ app.get("/api/diagnostics", requireInternalToken, async (req, res) => {
 app.get("/health", async (_req, res) => {
   const checks = {};
   checks.session_recovery_version = "2026-10-12";
+  checks.receive_sync_version = "status-ack-2026-12-01.1";
   checks.voice_audio_profile_version = VOICE_AUDIO_PROFILE_VERSION;
   checks.catalog_reply_context_version = CATALOG_REFERENCE_VERSION;
   checks.connection_diagnostics = connectionJournal.health();
   checks.session_alerts = { flapping: reconnectTracker.flappingCount(), needing_qr: [...sessions.values()].filter((session) => session.status === "needs_reconnect").length, reconnecting: [...sessions.values()].filter((session) => session.status === "reconnecting").length };
+  checks.sessions_with_stalled_sync = [...sessions.values()].filter((session) => hasStalledOfflineSync(session)).length;
   let healthy = true;
 
   // 1. Checa variáveis de ambiente obrigatórias

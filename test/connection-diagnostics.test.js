@@ -120,3 +120,21 @@ test("corrupt lines cannot expose payloads or break subsequent history", async (
   assert.equal(records.length, 1);
   assert.deepEqual(records[0].details, { status_code: 428 });
 });
+
+test("offline sync milestones and ACK class omit private protocol fields", () => {
+  const ws = new EventEmitter();
+  const events = [];
+  const session = { sessionKey: CUSTOMER };
+  attachTransportDiagnostics({ ws }, session, (type, _key, details) => events.push({ type, details }), () => 1000);
+  ws.emit("CB:ib,,offline_preview", { content: [{ tag: "offline_preview", attrs: { count: "120", message: "20", status: "100", id: "private" } }] });
+  ws.emit("CB:status", { attrs: { id: "private" } });
+  assert.equal(session.offlineSyncStartedAt, 1000);
+  ws.emit("CB:ib,,offline", {});
+  assert.equal(session.offlineSyncStartedAt, null);
+  assert.deepEqual(events, [
+    { type: "offline_sync_started", details: { offline_count: 120, offline_messages: 20, offline_statuses: 100 } },
+    { type: "offline_sync_completed", details: { status_frames: 1 } },
+  ]);
+  assert.deepEqual(sanitizeDiagnosticDetails({ ack_class: "status", id: "private", offline_count: 120 }), { ack_class: "status", offline_count: 120 });
+  assert.deepEqual(sanitizeDiagnosticDetails({ ack_class: "private" }), { ack_class: "unknown" });
+});

@@ -9,10 +9,12 @@ export function disconnectDiagnostics(error, statusCode) {
     : data;
   const streamReason = safeLabel(reasonNode?.tag)
     || (/^Stream Errored \(([a-z0-9_-]+)\)$/.exec(error?.message || "")?.[1] ?? null);
+  const ackClass = reasonNode?.attrs?.class;
   return {
     status_code: Number.isInteger(statusCode) ? statusCode : null,
     stream_reason: streamReason,
     conflict_type: streamReason === "conflict" ? safeLabel(reasonNode?.attrs?.type) : null,
+    ...(streamReason === "ack" && { ack_class: ["status", "message", "notification", "receipt", "call"].includes(ackClass) ? ackClass : "unknown" }),
   };
 }
 

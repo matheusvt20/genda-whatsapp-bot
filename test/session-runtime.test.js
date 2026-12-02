@@ -38,7 +38,7 @@ async function runtime(t, options = {}) {
   source = source.slice(source.indexOf("const originalConsoleInfo"));
   const startup = source.indexOf("void startServer().catch");
   source = source.slice(0, startup) + source.slice(source.indexOf("async function shutdown", startup));
-  source += "\nglobalThis.runtime = { createSession, clearStoredSessionAuth, sessions, resetSessionReconnectState, restoreAllSessions, connectionJournal, reconnectTracker, shutdown, endSessionInternally, forwardWhatsAppMessage, observeLiveMessageHealth, decryptRecoveryState };";
+  source += "\nglobalThis.runtime = { createSession, clearStoredSessionAuth, sessions, resetSessionReconnectState, restoreAllSessions, connectionJournal, reconnectTracker, shutdown, endSessionInternally, forwardWhatsAppMessage, observeLiveMessageHealth, decryptRecoveryState, effectiveSessionStatus, recoverStaleMessageListener };";
   const context = vm.createContext({
     ...auth, ...lifecycle, ...disconnect, ...reconnect, ...phone, ...diagnostics, ...messageContent, createMessageDeliveryTracker,
     monitorEventLoopDelay, supabaseHeaders,
@@ -301,4 +301,32 @@ test("history recovery requires a live session and selects the conversation with
   assert.equal(request[2], Date.parse("2026-12-01T10:51:41Z"));
   assert.ok(requests.some(r => r.url.includes("user_id=eq." + sessionKey + "&id=eq." + conversationId)));
   assert.equal(requests.some(r => r.method === "DELETE"), false);
+});
+
+test("a stalled offline sync reconnects only the affected session and retains its pairing", async (t) => {
+  const { api, session, sockets, local, requests } = await runtime(t);
+  session.status = "connected";
+  assert.equal(await api.recoverStaleMessageListener(session), false);
+  const ws = sockets[0].ws;
+  ws.emit("CB:ib,,offline_preview", { content: [{ tag: "offline_preview", attrs: { count: "104", message: "20", status: "84" } }] });
+  ws.emit("CB:status", {});
+  assert.equal(api.effectiveSessionStatus(session), "connected");
+  ws.emit("CB:ib,,offline", {});
+  assert.equal(await api.recoverStaleMessageListener(session), false);
+  ws.emit("CB:ib,,offline_preview", { content: [{ tag: "offline_preview", attrs: { count: "104" } }] });
+  session.offlineSyncStartedAt = Date.now() - 121_000;
+  ws.emit("CB:message", {});
+  assert.equal(await api.recoverStaleMessageListener(session), false);
+  session.offlineSyncProgressAt = Date.now() - 121_000;
+  assert.equal(api.effectiveSessionStatus(session), "reconnecting");
+  assert.equal(await api.recoverStaleMessageListener(session), true);
+  await session.runLifecycle(() => {});
+  assert.equal(session.status, "reconnecting");
+  assert.equal(JSON.parse(await fs.readFile(path.join(local, "creds.json"))).nextPreKeyId, 99);
+  assert.equal(requests.some((request) => request.method === "DELETE"), false);
+
+  session.status = "connected";
+  session.messageListenerRecoveryInProgress = false;
+  assert.equal(await api.recoverStaleMessageListener(session), false);
+  assert.equal(api.effectiveSessionStatus(session), "reconnecting");
 });

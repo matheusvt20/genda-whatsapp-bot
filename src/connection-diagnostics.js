@@ -4,19 +4,20 @@ import { createInterface } from "node:readline";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 
-export const DIAGNOSTICS_VERSION = "2026-10-12.1";
+export const DIAGNOSTICS_VERSION = "2026-12-01.1";
 const DAY_MS = 86400000;
-const EVENTS = new Set(["decrypt_retry_pending", "process_started", "process_shutdown", "runtime_sample", "session_start", "session_connected", "session_closed", "transport_closed", "transport_error", "transport_http_error", "provider_stream_error", "reconnect_scheduled", "reconnect_failed", "internal_recovery", "auth_loaded", "auth_backup_failed", "auth_cleared", "event_handler_failed", "manual_wipe", "health_warning"]);
+const EVENTS = new Set(["decrypt_retry_pending", "process_started", "process_shutdown", "runtime_sample", "session_start", "session_connected", "session_closed", "transport_closed", "transport_error", "transport_http_error", "provider_stream_error", "reconnect_scheduled", "reconnect_failed", "internal_recovery", "auth_loaded", "auth_backup_failed", "auth_cleared", "event_handler_failed", "manual_wipe", "health_warning", "offline_sync_started", "offline_sync_completed", "offline_sync_stalled"]);
 const LABELS = {
   cause: new Set(["internal_action", "device_removed", "authorization_rejected", "session_conflict", "provider_stream_error", "transport_failure", "transport_closed_unknown", "unknown"]),
-  reason: new Set(["SIGTERM", "SIGINT", "api_wipe", "fresh_qr", "decrypt_recovery", "decrypt_unhealthy", "listener_recovery", "listener_unhealthy", "revoked_auth", "startup", "reconnect", "process_shutdown", "resource_pressure", "unknown"]),
+  reason: new Set(["SIGTERM", "SIGINT", "api_wipe", "fresh_qr", "decrypt_recovery", "decrypt_unhealthy", "listener_recovery", "listener_unhealthy", "offline_sync_recovery", "revoked_auth", "startup", "reconnect", "process_shutdown", "resource_pressure", "unknown"]),
   source: new Set(["local", "remote", "new"]),
   stream_reason: new Set(["conflict", "ack", "failure", "restart_required", "unknown"]),
+  ack_class: new Set(["status", "message", "notification", "receipt", "call", "unknown"]),
   conflict_type: new Set(["device_removed", "replaced", "unknown"]),
   network_code: new Set(["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "ENOTFOUND", "EAI_AGAIN", "EPIPE", "CERT_HAS_EXPIRED", "ERR_TLS_CERT_ALTNAME_INVALID", "unknown"]),
   state: new Set(["initializing", "connected", "disconnected", "qr_pending", "reconnecting", "needs_reconnect", "error"]),
 };
-const NUMBERS = new Set(["status_code", "close_code", "http_status", "attempt", "delay_ms", "connected_ms", "downtime_ms", "decrypt_errors", "decrypt_errors_total", "last_message_age_ms", "last_transport_age_ms", "recent_closes", "rss_mb", "heap_mb", "event_loop_max_ms", "cpu_percent", "uptime_ms", "sessions_connected", "sessions_reconnecting", "sessions_needing_qr", "sessions_flapping"]);
+const NUMBERS = new Set(["status_code", "close_code", "http_status", "attempt", "delay_ms", "connected_ms", "downtime_ms", "decrypt_errors", "decrypt_errors_total", "last_message_age_ms", "last_transport_age_ms", "recent_closes", "rss_mb", "heap_mb", "event_loop_max_ms", "cpu_percent", "uptime_ms", "sessions_connected", "sessions_reconnecting", "sessions_needing_qr", "sessions_flapping", "offline_count", "offline_messages", "offline_statuses", "status_frames"]);
 const BOOLS = new Set(["auth_cleared", "should_reconnect", "previous_shutdown_observed", "close_reason_present"]);
 const uuid = (value) => typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) ? value : null;
 
@@ -56,6 +57,40 @@ export function attachTransportDiagnostics(sock, session, record, now = Date.now
   });
   ws.on("unexpected-response", (_request, response) => record("transport_http_error", session.sessionKey, { http_status: response?.statusCode }));
   ws.on("message", () => { session.lastTransportMessageAt = now(); });
+  ws.on("CB:ib,,offline_preview", (node) => {
+    const attrs = Array.isArray(node?.content)
+      ? node.content.find((child) => child?.tag === "offline_preview")?.attrs
+      : undefined;
+    const readCount = (name) => {
+      const value = Number(attrs?.[name]);
+      return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+    };
+    const offline_count = readCount("count");
+    const offline_messages = readCount("message");
+    const offline_statuses = readCount("status");
+    if (!offline_count && !offline_messages && !offline_statuses) return;
+    if (session.offlineSyncStartedAt == null) {
+      session.offlineSyncStartedAt = now();
+      session.offlineSyncStallReported = false;
+      record("offline_sync_started", session.sessionKey, { offline_count, offline_messages, offline_statuses });
+    }
+  });
+  const noteOfflineProgress = () => {
+    if (session.offlineSyncStartedAt != null) session.offlineSyncProgressAt = now();
+  };
+  for (const type of ["message", "notification", "receipt", "call"]) {
+    ws.on(`CB:${type}`, noteOfflineProgress);
+  }
+  ws.on("CB:status", () => {
+    noteOfflineProgress();
+    session.statusFrames = (session.statusFrames ?? 0) + 1;
+  });
+  ws.on("CB:ib,,offline", () => {
+    session.offlineSyncStartedAt = null;
+    session.offlineSyncProgressAt = null;
+    session.offlineSyncStallReported = false;
+    record("offline_sync_completed", session.sessionKey, { status_frames: session.statusFrames ?? 0 });
+  });
 }
 
 export function createReconnectTracker({ now = Date.now, windowMs = 10 * 60000, threshold = 3 } = {}) {
