@@ -55,6 +55,9 @@ async function runtime(t, options = {}) {
     },
     fetch: async (url, init = {}) => {
       requests.push({ url: String(url), method: init.method || "GET", body: init.body });
+      if (String(url).includes("status=in.(connected,waiting)") && options.restoreRows) {
+        return Response.json(options.restoreRows);
+      }
       if (String(url).includes("/whatsapp_messages?") && options.conversation) {
         return new Response(JSON.stringify([{ whatsapp_message_id: "original-provider-id", direction: "inbound", created_at: "2026-12-01T10:51:41Z" }]), { headers: { "content-type": "application/json" } });
       }
@@ -84,8 +87,8 @@ test("real reconnect handler retains local auth for the historical 401 conflict"
   assert.equal(session.status, "reconnecting");
   assert.equal(JSON.parse(await fs.readFile(path.join(local, "creds.json"))).nextPreKeyId, 99);
   assert.equal(requests.some((request) => request.method === "DELETE"), false);
-  const status = requests.find((request) => request.method === "POST" && request.url.includes("/whatsapp_connections"));
-  assert.equal(JSON.parse(status.body).device_info.disconnect.stream_reason, "conflict");
+  const status = requests.find((request) => request.method === "POST" && request.url.includes("/rpc/record_whatsapp_session_status"));
+  assert.equal(JSON.parse(status.body).p_device_info.disconnect.stream_reason, "conflict");
 });
 
 test("real device_removed handler clears revoked auth and ignores subsequent credentials events", async (t) => {
@@ -112,7 +115,7 @@ test("real open and close handlers remain ordered while a backup upload is slow"
   release();
   await session.runLifecycle(() => {});
   assert.equal(session.status, "reconnecting");
-  const updates = requests.filter((request) => request.method === "POST" && request.url.includes("/whatsapp_connections")).map((request) => JSON.parse(request.body).status);
+  const updates = requests.filter((request) => request.method === "POST" && request.url.includes("/rpc/record_whatsapp_session_status")).map((request) => JSON.parse(request.body).p_status);
   assert.deepEqual(updates, ["connected", "waiting"]);
 });
 
@@ -120,6 +123,19 @@ test("real auto-restore includes sessions interrupted during reconnection", asyn
   const { api, requests } = await runtime(t);
   await api.restoreAllSessions();
   assert.ok(requests.some((request) => request.url.includes("status=in.(connected,waiting)")));
+});
+
+test("auto-restore records missing credentials against the secondary session, preserving the primary", async (t) => {
+  const { api, requests } = await runtime(t, { restoreRows: [
+    { user_id: "customer", session_key: "line-secondary" },
+  ] });
+  await api.restoreAllSessions();
+  const writes = requests
+    .filter((request) => request.url.includes("/rpc/record_whatsapp_session_status"))
+    .map((request) => JSON.parse(request.body));
+  assert.deepEqual(writes.map(({ p_session_key, p_status }) => [p_session_key, p_status]), [
+    ["line-secondary", "disconnected"],
+  ]);
 });
 
 test("real close handler correlates native transport evidence and retains auth", async (t) => {

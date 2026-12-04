@@ -1666,30 +1666,26 @@ async function supabaseStorageFetch(pathname, options = {}) {
 async function syncConnectionStatus(sessionKey, status, extra = {}) {
   if (!SUPABASE_SERVICE_ROLE_KEY) return;
 
-  const payload = {
-    user_id: sessionKey,
-    session_key: sessionKey,
-    status: toDatabaseStatus(status),
-    phone_number: extra.phone || null,
-    device_info: {
-      source: "genda-whatsapp-bot",
-      api_status: toApiStatus(status),
-      last_error: extra.lastError || null,
-      health_reason: extra.healthReason || null,
-      disconnect: extra.disconnect || null,
-    },
-    updated_at: new Date().toISOString(),
-  };
-
-  const response = await supabaseFetch("/whatsapp_connections?on_conflict=user_id", {
+  const response = await supabaseFetch("/rpc/record_whatsapp_session_status", {
     method: "POST",
-    headers: { Prefer: "resolution=merge-duplicates" },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      p_session_key: sessionKey,
+      p_status: toDatabaseStatus(status),
+      p_phone_number: extra.phone || null,
+      p_device_info: {
+        source: "genda-whatsapp-bot",
+        api_status: toApiStatus(status),
+        last_error: extra.lastError || null,
+        health_reason: extra.healthReason || null,
+        disconnect: extra.disconnect || null,
+      },
+    }),
   });
 
   if (response && !response.ok) {
-    const text = await response.text();
-    console.error("[bot] failed to sync whatsapp_connections", response.status, text);
+    console.error("[bot] failed to sync WhatsApp session status", response.status);
+  } else if (response && await response.json() === null) {
+    console.warn("[bot] skipped status for unregistered WhatsApp session");
   }
 }
 
@@ -2814,7 +2810,7 @@ async function restoreAllSessions() {
     console.log(`[bot] auto-restore: restoring ${rows.length} session(s)`);
     for (const row of rows) {
       if (isShuttingDown) break;
-      const key = (row.user_id || row.session_key || "").trim();
+      const key = (row.session_key || row.user_id || "").trim();
       if (!key) continue;
 
       for (let attempt = 1; attempt <= AUTO_RESTORE_RETRY_ATTEMPTS; attempt += 1) {
